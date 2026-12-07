@@ -1,0 +1,159 @@
+"""Unit tests for the non-GUI logic.  Run:  python -m unittest discover -s tests -v
+
+The CSV fixture below is synthetic test data that exercises the parser; the
+application itself never contains hard-coded servers.
+"""
+import base64
+import os
+import sys
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from core.ovpn_config import ConfigError, describe_config, sanitize_config  # noqa: E402
+from core.ping_manager import build_ping_command, parse_ping_output  # noqa: E402
+from core.server_model import PingStatus  # noqa: E402
+from core.server_selector import Strategy, find_best, rank  # noqa: E402
+from core.vpngate_api import ApiError, parse_servers  # noqa: E402
+from utils.formatting import format_bytes, format_uptime  # noqa: E402
+
+OVPN = """client
+dev tun
+proto tcp
+remote 8.8.4.4 443
+cipher AES-128-CBC
+auth SHA1
+resolv-retry infinite
+nobind
+persist-key
+persist-tun
+up "/bin/sh -c 'touch /tmp/pwned'"
+script-security 2
+plugin /tmp/evil.so
+log /tmp/x
+verb 5
+<ca>
+-----BEGIN CERTIFICATE-----
+MIIBsTCCAVegAwIBAgIJAJ
+-----END CERTIFICATE-----
+</ca>
+<evil>
+rm -rf /
+</evil>
+"""
+
+
+def _csv(rows: list[str]) -> str:
+    header = ("#HostName,IP,Score,Ping,Speed,CountryLong,CountryShort,NumVpnSessions,Uptime,"
+              "TotalUsers,TotalTraffic,LogType,Operator,Message,OpenVPN_ConfigData_Base64")
+    return "*vpn_servers\n" + header + "\n" + "\n".join(rows) + "\n*\n"
+
+
+def _row(ip="8.8.4.4", ping="12", cfg=None) -> str:
+    cfg_b64 = base64.b64encode((cfg or OVPN).encode()).decode()
+    return f"vpn1,{ip},1000,{ping},95000000,Japan,JP,10,86400000,500,123456789,2weeks,Op,msg,{cfg_b64}"
+
+
+class ApiParsingTests(unittest.TestCase):
+    def test_parses_valid_record(self):
+        result = parse_servers(_csv([_row()]))
+        self.assertEqual(len(result.servers), 1)
+        s = result.servers[0]
+        self.assertEqual((s.ip, s.country_code, s.reported_ping), ("8.8.4.4", "JP", 12))
+        self.assertAlmostEqual(s.speed_mbps, 95.0)
+        self.assertIn("remote 8.8.4.4 443", s.config)
+
+    def test_skips_malformed_records(self):
+        rows = [_row(), "garbage,line", _row(ip="not-an-ip"), _row(ip="10.0.0.1"),
+                "h,1.1.1.1,1,1,1,X,XX,1,1,1,1,l,o,m,@@@notbase64@@@"]
+        result = parse_servers(_csv(rows))
+        self.assertEqual(len(result.servers), 1)
+        self.assertEqual(result.skipped, 4)
+
+    def test_invalid_ping_dash(self):
+        result = parse_servers(_csv([_row(ping="-")]))
+        self.assertIsNone(result.servers[0].reported_ping)
+
+    def test_html_response_rejected(self):
+        with self.assertRaises(ApiError):
+            parse_servers("<html><body>Service unavailable</body></html>")
+
+
+class SanitizerTests(unittest.TestCase):
+    def test_dangerous_directives_removed(self):
+        cfg = sanitize_config(OVPN)
+        text = cfg.text
+        for bad in ("pwned", "plugin", "log /tmp", "script-security 2", "evil", "rm -rf", "verb 5"):
+            self.assertNotIn(bad, text)
+        self.assertIn("remote 8.8.4.4 443", text)
+        self.assertIn("<ca>", text)
+        self.assertIn("script-security 1", text)
+        self.assertIn("redirect-gateway def1", text)
+        self.assertIn("up", cfg.removed)
+        self.assertIn("plugin", cfg.removed)
+
+    def test_requires_remote_and_ca(self):
+        with self.assertRaises(ConfigError):
+            sanitize_config("client\ndev tun\n<ca>\nAAAA\n</ca>\n")
+        with self.assertRaises(ConfigError):
+            sanitize_config("client\nremote 1.2.3.4 443\n")
+
+    def test_describe(self):
+        info = describe_config(OVPN)
+        self.assertEqual(info.tcp_port, 443)
+        self.assertEqual(info.summary, "TCP 443")
+
+
+class PingTests(unittest.TestCase):
+    def test_windows_output(self):
+        out = ("Pinging 8.8.8.8 with 32 bytes of data:\r\n"
+               "Reply from 8.8.8.8: bytes=32 time=12ms TTL=117\r\n"
+               "Reply from 8.8.8.8: bytes=32 time<1ms TTL=117\r\n\r\n"
+               "Approximate round trip times in milli-seconds:\r\n"
+               "    Minimum = 12ms, Maximum = 14ms, Average = 13ms\r\n")
+        self.assertEqual(parse_ping_output(out), [12.0, 1.0])
+
+    def test_unreachable_has_no_times(self):
+        out = "Reply from 10.0.0.1: Destination host unreachable.\nRequest timed out.\n"
+        self.assertEqual(parse_ping_output(out), [])
+
+    def test_linux_output(self):
+        self.assertEqual(parse_ping_output("64 bytes from 1.1.1.1: icmp_seq=1 ttl=57 time=9.84 ms"), [9.84])
+
+    def test_command_rejects_injection(self):
+        with self.assertRaises(ValueError):
+            build_ping_command("ping", "1.1.1.1; rm -rf /", 1, 1000)
+        with self.assertRaises(ValueError):
+            build_ping_command("ping", "-f", 1, 1000)
+
+
+class SelectorTests(unittest.TestCase):
+    def _servers(self):
+        servers = parse_servers(_csv([_row(ip="8.8.4.4"), _row(ip="1.1.1.1"), _row(ip="9.9.9.9")])).servers
+        for s, (ping, speed) in zip(servers, [(50, 10e6), (20, 5e6), (80, 90e6)]):
+            s.status, s.actual_ping_ms, s.speed_bps = PingStatus.ONLINE, ping, int(speed)
+        servers[0].score = 3
+        return servers
+
+    def test_strategies(self):
+        s = self._servers()
+        self.assertEqual(find_best(s, Strategy.LOWEST_PING).ip, "1.1.1.1")
+        self.assertEqual(find_best(s, Strategy.HIGHEST_SPEED).ip, "9.9.9.9")
+        self.assertEqual(find_best(s, Strategy.HIGHEST_SCORE).ip, "1.1.1.1" if s[1].score >= s[0].score else "8.8.4.4")
+
+    def test_untested_are_ignored(self):
+        s = self._servers()
+        for server in s:
+            server.reset_test()
+        self.assertEqual(rank(s, Strategy.BALANCED), [])
+
+
+class FormattingTests(unittest.TestCase):
+    def test_formats(self):
+        self.assertEqual(format_bytes(1536), "1.5 KB")
+        self.assertEqual(format_bytes(5 * 1024 ** 4), "5.0 TB")
+        self.assertEqual(format_uptime(90_000_000), "1d 1h")
+
+
+if __name__ == "__main__":
+    unittest.main()

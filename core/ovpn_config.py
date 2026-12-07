@@ -1,0 +1,310 @@
+"""Parsing and *sanitising* of untrusted OpenVPN client configurations.
+
+Configurations downloaded from VPN Gate are untrusted input. OpenVPN configs
+can run arbitrary programs (``up``, ``down``, ``route-up``, ``tls-verify``,
+``plugin`` ...), read/write arbitrary files (``log``, ``status``, ``writepid``,
+``ca <path>``) and open management sockets. Because OpenVPN is run with
+administrator rights, we never pass a downloaded file to OpenVPN verbatim.
+
+Instead we use a strict **allow-list**: every line is parsed, only known-safe
+directives with safe argument characters are copied, inline certificate blocks
+are validated, and everything else is dropped (and reported by directive name
+only - values are never logged).
+"""
+from __future__ import annotations
+
+import re
+import shlex
+from dataclasses import dataclass, field
+from typing import Iterator, Optional
+
+
+class ConfigError(ValueError):
+    """Raised when a configuration is unusable or unsafe."""
+
+
+MAX_CONFIG_CHARS = 200_000
+
+BLOB_TAGS = {"ca", "cert", "key", "tls-auth", "tls-crypt", "tls-crypt-v2", "extra-certs"}
+PROTOCOLS = {"udp", "tcp", "udp4", "tcp4", "udp6", "tcp6", "tcp-client"}
+
+# name -> (min_args, max_args). Arguments must also match _SAFE_TOKEN.
+ALLOWED: dict[str, tuple[int, int]] = {
+    "client": (0, 0),
+    "tls-client": (0, 0),
+    "pull": (0, 0),
+    "nobind": (0, 0),
+    "persist-key": (0, 0),
+    "persist-tun": (0, 0),
+    "float": (0, 0),
+    "remote-random": (0, 0),
+    "mute-replay-warnings": (0, 0),
+    "auth-nocache": (0, 0),
+    "cipher": (1, 1),
+    "auth": (1, 1),
+    "data-ciphers": (1, 1),
+    "data-ciphers-fallback": (1, 1),
+    "ncp-ciphers": (1, 1),
+    "key-direction": (1, 1),
+    "remote-cert-tls": (1, 1),
+    "ns-cert-type": (1, 1),
+    "tls-version-min": (1, 2),
+    "tls-cipher": (1, 1),
+    "comp-lzo": (0, 1),
+    "compress": (0, 1),
+    "allow-compression": (1, 1),
+    "resolv-retry": (1, 1),
+    "route-method": (1, 1),
+    "route-delay": (1, 2),
+    "keepalive": (2, 2),
+    "ping": (1, 1),
+    "ping-restart": (1, 1),
+    "ping-exit": (1, 1),
+    "tun-mtu": (1, 1),
+    "link-mtu": (1, 1),
+    "mssfix": (0, 1),
+    "fragment": (1, 1),
+    "reneg-sec": (1, 1),
+    "sndbuf": (1, 1),
+    "rcvbuf": (1, 1),
+    "connect-retry": (1, 2),
+    "connect-retry-max": (1, 1),
+    "connect-timeout": (1, 1),
+    "server-poll-timeout": (1, 1),
+    "explicit-exit-notify": (0, 1),
+    "tls-timeout": (1, 1),
+    "hand-window": (1, 1),
+    "tran-window": (1, 1),
+    "replay-window": (1, 2),
+    "mute": (1, 1),
+}
+# Directives we silently replace with our own values.
+_REPLACED = {"verb", "script-security", "redirect-gateway"}
+
+_SAFE_TOKEN = re.compile(r"^[A-Za-z0-9_.:/+@=,\-]+$")
+_HOST = re.compile(r"^[A-Za-z0-9.\-:]{1,253}$")
+_BLOB_LINE = re.compile(r"^[A-Za-z0-9+/=:.,\- ]*$")
+_OPEN_TAG = re.compile(r"^<([A-Za-z0-9_\-]+)>$")
+
+
+@dataclass(frozen=True)
+class Endpoint:
+    proto: str
+    host: str
+    port: int
+
+    @property
+    def is_tcp(self) -> bool:
+        return self.proto.startswith("tcp")
+
+
+@dataclass(frozen=True)
+class ConfigInfo:
+    endpoints: tuple[Endpoint, ...] = ()
+    cipher: str = ""
+
+    @property
+    def tcp_port(self) -> Optional[int]:
+        for endpoint in self.endpoints:
+            if endpoint.is_tcp:
+                return endpoint.port
+        return None
+
+    @property
+    def summary(self) -> str:
+        seen: list[str] = []
+        for e in self.endpoints:
+            label = f"{'TCP' if e.is_tcp else 'UDP'} {e.port}"
+            if label not in seen:
+                seen.append(label)
+        return " · ".join(seen) if seen else "no endpoint"
+
+
+@dataclass
+class SanitizedConfig:
+    text: str
+    info: ConfigInfo
+    removed: list[str] = field(default_factory=list)
+
+
+# --------------------------------------------------------------------- parsing
+def _iter_items(text: str) -> Iterator[tuple[str, str, object]]:
+    """Yield ("directive", name, args) / ("blob", tag, lines|None) / ("bad", name, None)."""
+    lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    i = 0
+    while i < len(lines):
+        line = lines[i].strip()
+        i += 1
+        if not line or line[0] in "#;":
+            continue
+        tag = _OPEN_TAG.match(line)
+        if tag:
+            name = tag.group(1).lower()
+            body: list[str] = []
+            closed = False
+            while i < len(lines):
+                inner = lines[i].strip()
+                i += 1
+                if inner.lower() == f"</{name}>":
+                    closed = True
+                    break
+                body.append(inner)
+            yield ("blob", name, body if closed else None)
+            continue
+        try:
+            tokens = shlex.split(line, comments=False, posix=True)
+        except ValueError:
+            yield ("bad", (line.split() or ["?"])[0][:40], None)
+            continue
+        if tokens:
+            yield ("directive", tokens[0].lstrip("-").lower(), tokens[1:])
+
+
+def _normalise_proto(proto: str) -> str:
+    return "tcp" if proto == "tcp-client" else proto
+
+
+def _valid_remote(args: list[str]) -> Optional[tuple[str, int, Optional[str]]]:
+    if not 1 <= len(args) <= 3:
+        return None
+    host = args[0]
+    if not _HOST.match(host):
+        return None
+    port = 1194
+    if len(args) >= 2:
+        if not args[1].isdigit() or not 1 <= int(args[1]) <= 65535:
+            return None
+        port = int(args[1])
+    proto: Optional[str] = None
+    if len(args) == 3:
+        if args[2].lower() not in PROTOCOLS:
+            return None
+        proto = _normalise_proto(args[2].lower())
+    return host, port, proto
+
+
+def describe_config(text: str) -> ConfigInfo:
+    """Extract endpoints and cipher from a config without validating it fully."""
+    default_proto = "udp"
+    remotes: list[tuple[str, int, Optional[str]]] = []
+    cipher = ""
+    for kind, name, payload in _iter_items(text):
+        if kind != "directive":
+            continue
+        args = payload  # type: ignore[assignment]
+        if name == "proto" and len(args) == 1 and args[0].lower() in PROTOCOLS:
+            default_proto = _normalise_proto(args[0].lower())
+        elif name == "remote":
+            parsed = _valid_remote(args)
+            if parsed:
+                remotes.append(parsed)
+        elif name == "cipher" and len(args) == 1 and _SAFE_TOKEN.match(args[0]):
+            cipher = args[0]
+    endpoints = tuple(Endpoint(proto or default_proto, host, port) for host, port, proto in remotes)
+    return ConfigInfo(endpoints=endpoints, cipher=cipher)
+
+
+# ------------------------------------------------------------------ sanitising
+def sanitize_config(
+    text: str,
+    *,
+    route_all_traffic: bool = True,
+    supports_data_ciphers: bool = True,
+) -> SanitizedConfig:
+    """Return a safe OpenVPN configuration built only from allow-listed directives."""
+    if len(text) > MAX_CONFIG_CHARS:
+        raise ConfigError("The configuration is unreasonably large and was rejected.")
+    if "\x00" in text:
+        raise ConfigError("The configuration contains binary data and was rejected.")
+
+    out: list[str] = []
+    removed: list[str] = []
+    seen: set[str] = set()
+    blobs: set[str] = set()
+    has_remote = False
+    has_dev = False
+    has_data_ciphers = False
+
+    for kind, name, payload in _iter_items(text):
+        if kind == "blob":
+            body = payload
+            if (
+                name in BLOB_TAGS
+                and isinstance(body, list)
+                and body
+                and all(_BLOB_LINE.match(line) for line in body)
+            ):
+                out.append(f"<{name}>")
+                out.extend(body)
+                out.append(f"</{name}>")
+                blobs.add(name)
+            else:
+                removed.append(f"<{name}>")
+            continue
+        if kind == "bad":
+            removed.append(name)
+            continue
+
+        args: list[str] = payload  # type: ignore[assignment]
+        if name in _REPLACED:
+            continue
+
+        if name == "dev":
+            if len(args) == 1 and args[0] in ("tun", "tap"):
+                out.append(f"dev {args[0]}")
+                has_dev = True
+            else:
+                removed.append(name)
+        elif name == "proto":
+            if len(args) == 1 and args[0].lower() in PROTOCOLS:
+                out.append(f"proto {args[0].lower()}")
+            else:
+                removed.append(name)
+        elif name == "remote":
+            if _valid_remote(args):
+                out.append("remote " + " ".join(args))
+                has_remote = True
+            else:
+                removed.append(name)
+        elif name == "setenv":
+            if args == ["opt", "block-outside-dns"]:
+                out.append("setenv opt block-outside-dns")
+            else:
+                removed.append(name)
+        elif name in ALLOWED:
+            lo, hi = ALLOWED[name]
+            if lo <= len(args) <= hi and all(_SAFE_TOKEN.match(a) for a in args):
+                out.append(" ".join([name, *args]))
+                seen.add(name)
+                if name == "data-ciphers":
+                    has_data_ciphers = True
+            else:
+                removed.append(name)
+        else:
+            removed.append(name)
+
+    if not has_remote:
+        raise ConfigError("The configuration has no valid 'remote' entry.")
+    if "ca" not in blobs:
+        raise ConfigError(
+            "The configuration does not embed a CA certificate, so the relay cannot be verified."
+        )
+
+    info = describe_config("\n".join(out))
+    header = ["# Sanitised by VPN Gate Manager: unsafe directives removed."]
+    footer: list[str] = []
+    if "client" not in seen:
+        footer.append("client")
+    if not has_dev:
+        footer.append("dev tun")
+    if supports_data_ciphers and not has_data_ciphers and info.cipher:
+        footer.append(f"data-ciphers AES-256-GCM:AES-128-GCM:CHACHA20-POLY1305:{info.cipher}")
+    footer += ["script-security 1", "auth-nocache", "verb 3"]
+    if route_all_traffic:
+        footer.append("redirect-gateway def1")
+
+    return SanitizedConfig(
+        text="\n".join(header + out + footer) + "\n",
+        info=info,
+        removed=removed,
+    )
