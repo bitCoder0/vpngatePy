@@ -13,13 +13,13 @@ from gui.styles import ping_color, speed_color, status_color
 from utils.formatting import flag_emoji, format_number, format_ping, format_speed, format_uptime
 
 COLUMNS = [
-    "★", "Country", "IP Address", "Hostname", "Actual Ping", "Reported Ping",
+    "★", "Country", "IP Address", "Port(s)", "Hostname", "Actual Ping", "Reported Ping",
     "Speed (Mbps)", "Sessions", "Uptime", "Score", "Status",
 ]
-(COL_FAV, COL_COUNTRY, COL_IP, COL_HOST, COL_PING, COL_REPORTED,
+(COL_FAV, COL_COUNTRY, COL_IP, COL_PORT, COL_HOST, COL_PING, COL_REPORTED,
  COL_SPEED, COL_SESSIONS, COL_UPTIME, COL_SCORE, COL_STATUS) = range(len(COLUMNS))
 
-COLUMN_WIDTHS = [40, 190, 130, 170, 120, 140, 140, 100, 90, 90, 130]
+COLUMN_WIDTHS = [40, 190, 130, 110, 170, 120, 140, 140, 100, 90, 90, 130]
 NUMERIC_COLUMNS = {COL_PING, COL_REPORTED, COL_SPEED, COL_SESSIONS, COL_UPTIME, COL_SCORE}
 SORT_ROLE = int(Qt.ItemDataRole.UserRole) + 1
 
@@ -73,6 +73,8 @@ class ServerTableModel(QAbstractTableModel):
             return f"{flag_emoji(s.country_code)}  {s.country}"
         if col == COL_IP:
             return s.ip
+        if col == COL_PORT:
+            return s.config_info.summary
         if col == COL_HOST:
             return s.hostname or "—"
         if col == COL_PING:
@@ -96,6 +98,9 @@ class ServerTableModel(QAbstractTableModel):
             return s.country.lower()
         if col == COL_IP:
             return int(ipaddress.ip_address(s.ip))
+        if col == COL_PORT:
+            endpoints = s.config_info.endpoints
+            return min((e.port for e in endpoints), default=0)
         if col == COL_HOST:
             return s.hostname.lower() or None
         if col == COL_PING:

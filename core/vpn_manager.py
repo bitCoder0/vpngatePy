@@ -403,6 +403,7 @@ class VpnManager(QObject):
                 server.config,
                 route_all_traffic=bool(self._settings.get("route_all_traffic")),
                 supports_data_ciphers=version >= (2, 5),
+                force_tcp=True,  # VPN Gate relays are always reached over TCP.
             )
         except ConfigError as exc:
             self.error.emit("config", f"This server's configuration was rejected: {exc}")

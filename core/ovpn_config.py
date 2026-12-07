@@ -237,6 +237,7 @@ def sanitize_config(
     *,
     route_all_traffic: bool = True,
     supports_data_ciphers: bool = True,
+    force_tcp: bool = False,
 ) -> SanitizedConfig:
     """Return a safe OpenVPN configuration built only from allow-listed directives."""
     if len(text) > MAX_CONFIG_CHARS:
@@ -253,6 +254,7 @@ def sanitize_config(
     has_data_ciphers = False
     has_data_ciphers_fallback = False
     cipher_value = ""
+    dropped_udp = 0
 
     for kind, name, payload in _iter_items(text):
         if kind == "blob":
@@ -285,12 +287,22 @@ def sanitize_config(
             else:
                 removed.append(name)
         elif name == "proto":
+            if force_tcp:
+                # TCP is forced in the footer; ignore the original proto directive.
+                continue
             if len(args) == 1 and args[0].lower() in PROTOCOLS:
                 out.append(f"proto {args[0].lower()}")
             else:
                 removed.append(name)
         elif name == "remote":
-            if _valid_remote(args):
+            parsed = _valid_remote(args)
+            if parsed:
+                _host, _port, proto = parsed
+                if force_tcp and proto is not None and proto.startswith("udp"):
+                    # Drop explicit UDP endpoints when a TCP-only connection is required.
+                    dropped_udp += 1
+                    removed.append("remote (udp excluded)")
+                    continue
                 out.append("remote " + " ".join(args))
                 has_remote = True
             else:
@@ -336,6 +348,10 @@ def sanitize_config(
             removed.append(name)
 
     if not has_remote:
+        if dropped_udp:
+            raise ConfigError(
+                "This relay only advertises UDP endpoints, but a TCP connection was requested."
+            )
         raise ConfigError("The configuration has no valid 'remote' entry.")
     if "ca" not in blobs:
         raise ConfigError(
@@ -360,6 +376,8 @@ def sanitize_config(
             footer.append(f"data-ciphers {_build_data_ciphers(fallback)}")
         if not has_data_ciphers_fallback:
             footer.append(f"data-ciphers-fallback {fallback}")
+    if force_tcp:
+        footer.append("proto tcp")
     footer += ["script-security 1", "auth-nocache", "verb 3"]
     if route_all_traffic:
         footer.append("redirect-gateway def1")
