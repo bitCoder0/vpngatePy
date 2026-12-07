@@ -165,6 +165,30 @@ class ForceTcpTests(unittest.TestCase):
             sanitize_config(udp_only, force_tcp=True)
 
 
+class TlsCompatTests(unittest.TestCase):
+    CFG = (
+        "client\ndev tun\nproto udp\nremote 1.2.3.4 1194 udp\nremote 1.2.3.4 443 tcp\n"
+        "cipher AES-128-CBC\n<ca>\n-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n</ca>\n"
+        "<tls-auth>\n-----BEGIN OpenVPN Static key V1-----\nBBBB\n-----END OpenVPN Static key V1-----\n</tls-auth>\n"
+        "key-direction 1\n"
+    )
+
+    def test_modern_client_lowers_tls_floor_and_relaxes_cert(self):
+        cfg = sanitize_config(self.CFG, supports_data_ciphers=True, supports_tls_cert_profile=True)
+        # TLS 1.0 floor fixes the ServerHello-then-timeout stall on old SoftEther relays.
+        self.assertIn("tls-version-min 1.0", cfg.text)
+        self.assertIn("tls-cert-profile legacy", cfg.text)
+        # tls-auth / key-direction must survive sanitisation.
+        self.assertIn("<tls-auth>", cfg.text)
+        self.assertIn("key-direction 1", cfg.text)
+
+    def test_openvpn_25_does_not_get_tls_cert_profile(self):
+        # tls-cert-profile was added in 2.6; on 2.5 it would be an "Unknown option" error.
+        cfg = sanitize_config(self.CFG, supports_data_ciphers=True, supports_tls_cert_profile=False)
+        self.assertIn("tls-version-min 1.0", cfg.text)
+        self.assertNotIn("tls-cert-profile", cfg.text)
+
+
 class ServerCacheTests(unittest.TestCase):
     def test_roundtrip_resets_transient_state(self):
         from core.server_model import PingStatus, Server

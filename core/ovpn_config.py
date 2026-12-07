@@ -238,6 +238,7 @@ def sanitize_config(
     route_all_traffic: bool = True,
     supports_data_ciphers: bool = True,
     force_tcp: bool = False,
+    supports_tls_cert_profile: bool = False,
 ) -> SanitizedConfig:
     """Return a safe OpenVPN configuration built only from allow-listed directives."""
     if len(text) > MAX_CONFIG_CHARS:
@@ -376,6 +377,19 @@ def sanitize_config(
             footer.append(f"data-ciphers {_build_data_ciphers(fallback)}")
         if not has_data_ciphers_fallback:
             footer.append(f"data-ciphers-fallback {fallback}")
+        # Older VPN Gate / SoftEther relays speak only TLS 1.0 on their OpenVPN
+        # control channel.  OpenVPN 2.6+ raised the default minimum to TLS 1.2,
+        # which makes the TLS handshake stall right after the ServerHello: the relay
+        # never completes the handshake, so the client times out (exactly the
+        # "Initial packet ... then read: Connection timed out" symptom).  Lowering
+        # the floor to TLS 1.0 lets these relays connect; modern relays still
+        # negotiate TLS 1.2/1.3 because this is only a minimum.
+        footer.append("tls-version-min 1.0")
+        if supports_tls_cert_profile:
+            # Older relay certificates (e.g. SHA-1 signatures) are rejected by
+            # OpenVPN 2.6+'s default "preferred" cert profile; use the lenient
+            # "legacy" profile so they are accepted.
+            footer.append("tls-cert-profile legacy")
     if force_tcp:
         footer.append("proto tcp")
     footer += ["script-security 1", "auth-nocache", "verb 3"]
