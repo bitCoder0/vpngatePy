@@ -236,8 +236,9 @@ FAILURE_PATTERNS = [
     _p(r"Cipher.*(not supported|negotiation failed)|no common cipher|Unsupported cipher|Cannot find cipher"
        r"|cipher .* not allowed",
        "cipher",
-       "OpenVPN could not agree on an encryption cipher with this (older) relay. Use OpenVPN 2.5+ "
-       "or try another server."),
+       "OpenVPN could not agree on an encryption cipher with this relay. This usually means the relay "
+       "runs an older OpenVPN version that only supports a legacy cipher. Try another server, and make "
+       "sure you are using OpenVPN 2.5 or newer."),
     _p(r"Cannot resolve host address|RESOLVE:", "resolve",
        "The relay's host name could not be resolved. Check your DNS/internet connection.", False),
     _p(r"TLS Error: TLS key negotiation failed|TLS handshake failed|TLS Error: TLS handshake failed", "tls",

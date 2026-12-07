@@ -104,6 +104,41 @@ class SanitizerTests(unittest.TestCase):
         self.assertEqual(info.summary, "TCP 443")
 
 
+class CipherNegotiationTests(unittest.TestCase):
+    """Older VPN Gate relays run OpenVPN versions that do not support NCP cipher
+    negotiation.  The sanitised config must pin an explicit ``data-ciphers-fallback``
+    (and offer the legacy CBC ciphers) so the client can agree on a cipher."""
+
+    BASE = (
+        "client\ndev tun\nproto udp\nremote 1.2.3.4 1194\n{auth}\n"
+        "<ca>\n-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n</ca>\n"
+    )
+
+    def test_modern_client_sets_fallback_and_legacy_ciphers(self):
+        cfg = sanitize_config(self.BASE.format(auth="cipher AES-256-CBC"), supports_data_ciphers=True)
+        self.assertIn("data-ciphers-fallback AES-256-CBC", cfg.text)
+        # Legacy CBC ciphers are offered so old relays can fall back to them.
+        self.assertIn("AES-256-CBC:AES-128-CBC:BF-CBC", cfg.text)
+        # The deprecated `cipher` directive must be dropped for OpenVPN 2.5+.
+        self.assertNotIn("cipher AES-256-CBC", cfg.text)
+
+    def test_missing_cipher_uses_default_fallback(self):
+        cfg = sanitize_config(self.BASE.format(auth="auth SHA1"), supports_data_ciphers=True)
+        self.assertIn("data-ciphers-fallback AES-256-CBC", cfg.text)
+        self.assertNotIn("\ncipher ", cfg.text)
+
+    def test_legacy_client_keeps_cipher_directive(self):
+        cfg = sanitize_config(self.BASE.format(auth="cipher AES-256-CBC"), supports_data_ciphers=False)
+        self.assertIn("cipher AES-256-CBC", cfg.text)
+        self.assertNotIn("data-ciphers", cfg.text)
+
+    def test_aead_cipher_downgraded_to_cbc_fallback(self):
+        cfg = sanitize_config(self.BASE.format(auth="cipher AES-256-GCM"), supports_data_ciphers=True)
+        # data-ciphers-fallback must be a CBC cipher, never an AEAD one.
+        self.assertIn("data-ciphers-fallback AES-256-CBC", cfg.text)
+        self.assertNotIn("data-ciphers-fallback AES-256-GCM", cfg.text)
+
+
 class PingTests(unittest.TestCase):
     def test_windows_output(self):
         out = ("Pinging 8.8.8.8 with 32 bytes of data:\r\n"

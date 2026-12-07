@@ -28,6 +28,18 @@ MAX_CONFIG_CHARS = 200_000
 BLOB_TAGS = {"ca", "cert", "key", "tls-auth", "tls-crypt", "tls-crypt-v2", "extra-certs"}
 PROTOCOLS = {"udp", "tcp", "udp4", "tcp4", "udp6", "tcp6", "tcp-client"}
 
+# Modern AEAD ciphers offered first - preferred whenever both sides support NCP.
+_GCM_DATA_CIPHERS = "AES-256-GCM:AES-128-GCM:CHACHA20-POLY1305"
+# Legacy CBC ciphers many older VPN Gate relays still require.  A client may
+# offer these safely: an NCP-capable server picks an AEAD cipher, while a
+# pre-NCP ("older") server falls back to one of these.
+_LEGACY_DATA_CIPHERS = ("AES-256-CBC", "AES-128-CBC", "BF-CBC")
+# Fallback used when a relay does not declare a cipher of its own.
+DEFAULT_RELAY_CIPHER = "AES-256-CBC"
+# Markers that identify AEAD ciphers, which cannot be used as the NCP fallback
+# (the fallback must be a CBC cipher).
+_AEAD_MARKERS = ("GCM", "POLY1305", "CCM")
+
 # name -> (min_args, max_args). Arguments must also match _SAFE_TOKEN.
 ALLOWED: dict[str, tuple[int, int]] = {
     "client": (0, 0),
@@ -205,6 +217,21 @@ def describe_config(text: str) -> ConfigInfo:
 
 
 # ------------------------------------------------------------------ sanitising
+def _is_aead(cipher: str) -> bool:
+    """Return True if *cipher* is an AEAD cipher (cannot be an NCP fallback)."""
+    return any(marker in cipher.upper() for marker in _AEAD_MARKERS)
+
+
+def _build_data_ciphers(fallback: str) -> str:
+    """Compose a ``data-ciphers`` list: AEAD first, then the relay cipher and
+    the common legacy CBC ciphers, with duplicates removed (order preserved)."""
+    parts = [c for c in _GCM_DATA_CIPHERS.split(":")]
+    for c in (fallback, *_LEGACY_DATA_CIPHERS):
+        if c and c not in parts:
+            parts.append(c)
+    return ":".join(parts)
+
+
 def sanitize_config(
     text: str,
     *,
@@ -224,6 +251,8 @@ def sanitize_config(
     has_remote = False
     has_dev = False
     has_data_ciphers = False
+    has_data_ciphers_fallback = False
+    cipher_value = ""
 
     for kind, name, payload in _iter_items(text):
         if kind == "blob":
@@ -271,6 +300,29 @@ def sanitize_config(
                 out.append("setenv opt block-outside-dns")
             else:
                 removed.append(name)
+        elif name == "cipher":
+            if len(args) == 1 and _SAFE_TOKEN.match(args[0]):
+                cipher_value = args[0]
+                if not supports_data_ciphers:
+                    # OpenVPN < 2.5 has no NCP; keep the legacy directive as-is.
+                    out.append(f"cipher {args[0]}")
+                # With data-ciphers support the cipher is re-emitted as
+                # `data-ciphers-fallback` in the footer so that both NCP-capable
+                # and pre-NCP ("older") relays can agree on a cipher.
+            else:
+                removed.append(name)
+        elif name == "data-ciphers":
+            if len(args) == 1 and _SAFE_TOKEN.match(args[0]):
+                out.append(f"data-ciphers {args[0]}")
+                has_data_ciphers = True
+            else:
+                removed.append(name)
+        elif name == "data-ciphers-fallback":
+            if len(args) == 1 and _SAFE_TOKEN.match(args[0]):
+                out.append(f"data-ciphers-fallback {args[0]}")
+                has_data_ciphers_fallback = True
+            else:
+                removed.append(name)
         elif name in ALLOWED:
             lo, hi = ALLOWED[name]
             if lo <= len(args) <= hi and all(_SAFE_TOKEN.match(a) for a in args):
@@ -297,8 +349,17 @@ def sanitize_config(
         footer.append("client")
     if not has_dev:
         footer.append("dev tun")
-    if supports_data_ciphers and not has_data_ciphers and info.cipher:
-        footer.append(f"data-ciphers AES-256-GCM:AES-128-GCM:CHACHA20-POLY1305:{info.cipher}")
+    if supports_data_ciphers:
+        # The NCP fallback must be a CBC cipher.  Prefer the relay's own cipher
+        # when it is CBC; otherwise fall back to the common VPN Gate default.
+        if cipher_value and not _is_aead(cipher_value):
+            fallback = cipher_value
+        else:
+            fallback = DEFAULT_RELAY_CIPHER
+        if not has_data_ciphers:
+            footer.append(f"data-ciphers {_build_data_ciphers(fallback)}")
+        if not has_data_ciphers_fallback:
+            footer.append(f"data-ciphers-fallback {fallback}")
     footer += ["script-security 1", "auth-nocache", "verb 3"]
     if route_all_traffic:
         footer.append("redirect-gateway def1")
