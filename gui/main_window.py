@@ -16,6 +16,7 @@ from core.server_model import PingResult, PingStatus, Server
 from core.tasks import TaskContext, TaskWorker
 from core.vpn_manager import EnvironmentReport, VpnManager, VpnState, check_environment
 from core.vpngate_api import FetchResult, fetch_servers
+from utils.cache import load_servers, save_servers
 from gui.best_server_dialog import BestServerDialog
 from gui.connection_panel import ConnectionPanel
 from gui.server_details import ServerDetails
@@ -378,6 +379,15 @@ class MainWindow(QMainWindow):
             lambda ctx: check_environment(str(self.settings.get("openvpn_path"))),
             on_success=self._on_env_report,
         )
+        # Show the most recently loaded servers immediately (works offline too);
+        # a fresh fetch then replaces them below.
+        cached = load_servers()
+        if cached:
+            self.servers = cached
+            self._by_ip = {s.ip: s for s in self.servers}
+            self.model.set_servers(self.servers)
+            self._rebuild_country_combo()
+            self._update_stats()
         self.refresh_servers(interactive=False)
 
     def refresh_servers(self, interactive: bool = True) -> None:
@@ -412,6 +422,7 @@ class MainWindow(QMainWindow):
         self.servers = result.servers
         self._by_ip = {s.ip: s for s in self.servers}
         self.model.set_servers(self.servers)
+        save_servers(self.servers)
         self._rebuild_country_combo()
 
         if self._chosen is not None:
@@ -502,7 +513,7 @@ class MainWindow(QMainWindow):
         self._apply_filters()
 
     def _refresh_placeholder(self) -> None:
-        if self._loading and not self.servers:
+        if self._loading:
             text = "Retrieving the public relay list from VPN Gate…"
         elif not self.servers and self._load_error:
             text = f"{self._load_error}\n\nPress “Refresh Servers” to try again."

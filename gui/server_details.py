@@ -4,6 +4,7 @@ from __future__ import annotations
 from typing import Optional
 
 from PySide6.QtCore import Qt, Signal
+from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import QGridLayout, QHBoxLayout, QLabel, QSizePolicy, QVBoxLayout, QWidget
 
 from core.server_model import PingStatus, Server
@@ -114,6 +115,45 @@ class ServerDetails(QWidget):
         self._choose_btn.clicked.connect(lambda: self._server and self.choose_requested.emit(self._server))
         self._fav_btn.clicked.connect(lambda: self._server and self.favorite_toggled.emit(self._server))
         self._test_btn.clicked.connect(lambda: self._server and self.test_requested.emit(self._server))
+
+        # Manual-profile section: the values needed to set up a connection by hand
+        # (e.g. on the VPN Gate website) plus a copy of the full OpenVPN config.
+        manual = QWidget()
+        manual.setObjectName("ManualProfile")
+        m_layout = QVBoxLayout(manual)
+        m_layout.setContentsMargins(0, 0, 0, 0)
+        m_layout.setSpacing(8)
+        m_head = QLabel("Manual profile")
+        m_head.setObjectName("SectionTitle")
+        m_layout.addWidget(m_head)
+        m_note = plain_label("Values to create a profile manually (e.g. on the VPN Gate site):", "Muted")
+        m_note.setWordWrap(True)
+        m_layout.addWidget(m_note)
+        m_grid = QGridLayout()
+        m_grid.setHorizontalSpacing(14)
+        m_grid.setVerticalSpacing(6)
+        m_grid.setColumnStretch(1, 1)
+        self._manual: dict[str, QLabel] = {}
+        for row, (key, title) in enumerate(
+            [("host", "Host"), ("port", "TCP port"), ("proto", "Protocol"), ("cipher", "Cipher")]
+        ):
+            name = QLabel(title)
+            name.setObjectName("FieldName")
+            value = plain_label("—", selectable=True)
+            value.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            m_grid.addWidget(name, row, 0)
+            m_grid.addWidget(value, row, 1)
+            self._manual[key] = value
+        m_layout.addLayout(m_grid)
+        self._copy_config_btn = make_button(
+            "Copy OpenVPN config", "ghost",
+            "Copy the full .ovpn configuration to the clipboard for manual import",
+        )
+        self._copy_config_btn.clicked.connect(self._copy_config)
+        m_layout.addWidget(self._copy_config_btn)
+        body.addWidget(manual)
+        self._manual_widget = manual
+
         self.show_server(None)
 
     # ----------------------------------------------------------------- API
@@ -154,6 +194,27 @@ class ServerDetails(QWidget):
         self._detail.setToolTip(detail)
         self._fav_btn.setText("★ Favourite" if self._is_favorite(s.ip) else "☆ Favourite")
         self._choose_btn.setEnabled(s.has_config)
+
+        tcp = self._tcp_port(s)
+        self._manual["host"].setText(s.ip)
+        self._manual["port"].setText(str(tcp) if tcp else "—")
+        self._manual["proto"].setText("TCP")
+        self._manual["cipher"].setText(s.config_info.cipher or "relay default")
+        self._copy_config_btn.setEnabled(s.has_config)
+
+    @staticmethod
+    def _tcp_port(s: Server) -> Optional[int]:
+        port = s.config_info.tcp_port
+        if port is not None:
+            return port
+        endpoints = s.config_info.endpoints
+        return endpoints[0].port if endpoints else None
+
+    def _copy_config(self) -> None:
+        s = self._server
+        if s is None or not s.has_config:
+            return
+        QGuiApplication.clipboard().setText(s.config)
 
     @staticmethod
     def _actual_text(s: Server) -> str:

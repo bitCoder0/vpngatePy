@@ -139,6 +139,58 @@ class CipherNegotiationTests(unittest.TestCase):
         self.assertNotIn("data-ciphers-fallback AES-256-GCM", cfg.text)
 
 
+class ForceTcpTests(unittest.TestCase):
+    BASE = (
+        "client\ndev tun\nproto udp\n"
+        "remote 1.2.3.4 1194 udp\nremote 1.2.3.4 443 tcp\nremote 1.2.3.4 995 tcp\n"
+        "cipher AES-256-CBC\n<ca>\n-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n</ca>\n"
+    )
+
+    def test_force_tcp_drops_udp_and_sets_proto(self):
+        cfg = sanitize_config(self.BASE, force_tcp=True)
+        self.assertIn("proto tcp", cfg.text)
+        self.assertNotIn("remote 1.2.3.4 1194 udp", cfg.text)
+        self.assertIn("remote 1.2.3.4 443 tcp", cfg.text)
+        self.assertIn("remote 1.2.3.4 995 tcp", cfg.text)
+        self.assertNotIn("proto udp", cfg.text)
+
+    def test_no_force_tcp_keeps_udp_by_default(self):
+        cfg = sanitize_config(self.BASE)
+        self.assertIn("remote 1.2.3.4 1194 udp", cfg.text)
+        self.assertIn("proto udp", cfg.text)
+
+    def test_force_tcp_udp_only_relay_rejected(self):
+        udp_only = "client\ndev tun\nproto udp\nremote 1.2.3.4 1194 udp\ncipher AES-256-CBC\n<ca>\nA\n</ca>\n"
+        with self.assertRaises(ConfigError):
+            sanitize_config(udp_only, force_tcp=True)
+
+
+class ServerCacheTests(unittest.TestCase):
+    def test_roundtrip_resets_transient_state(self):
+        from core.server_model import PingStatus, Server
+        from utils.cache import load_servers, save_servers
+
+        server = Server(
+            hostname="vpn1", ip="1.2.3.4", country="Japan", country_code="JP", score=1000,
+            reported_ping=12, speed_bps=95000000, sessions=10, uptime_ms=86400000,
+            total_users=500, total_traffic=123456789, operator="Op", config_b64="",
+            config="client\ndev tun\nremote 1.2.3.4 1194 udp\nremote 1.2.3.4 443 tcp\n",
+            actual_ping_ms=5, status=PingStatus.ONLINE, status_detail="", tcp_ms=5,
+        )
+        import tempfile
+        from pathlib import Path
+        path = Path(tempfile.mkdtemp()) / "servers.json"
+        self.assertTrue(save_servers([server], path=path))
+        loaded = load_servers(path=path)
+        self.assertEqual(len(loaded), 1)
+        s = loaded[0]
+        self.assertEqual(s.ip, "1.2.3.4")
+        self.assertIsNone(s.actual_ping_ms)
+        self.assertEqual(s.status, PingStatus.UNTESTED)
+        # Cached config is still usable for connection.
+        self.assertEqual(s.config_info.tcp_port, 443)
+
+
 class PingTests(unittest.TestCase):
     def test_windows_output(self):
         out = ("Pinging 8.8.8.8 with 32 bytes of data:\r\n"
